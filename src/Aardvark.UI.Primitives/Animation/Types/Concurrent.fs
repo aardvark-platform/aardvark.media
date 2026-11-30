@@ -36,7 +36,12 @@ type internal ConcurrentGroupInstance<'Model, 'Value>(name : Symbol, definition 
 and internal ConcurrentGroupMembers<'Model>(members : IAnimation<'Model>[]) =
     let duration =
         ValueCache (fun _ ->
-            members |> Array.map _.TotalDuration |> Array.max
+            let mutable maximum = members.[0].TotalDuration
+            for i = 1 to members.Length - 1 do
+                let duration = members.[i].TotalDuration
+                if duration.TotalNanoseconds > maximum.TotalNanoseconds then
+                    maximum <- duration
+            maximum
         )
 
     member x.Data : IAnimation<'Model>[] = members

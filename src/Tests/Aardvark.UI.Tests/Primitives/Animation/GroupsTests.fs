@@ -1298,6 +1298,144 @@ module ``Groups Tests`` =
                     Expect.equal instance.Position (LocalTime.ofSeconds 0.1) "Raw public position"
             }
 
+    module private DurationCache =
+
+        let private child getDuration =
+            { new IAnimation<unit> with
+                member _.Duration = failwith "Only TotalDuration should be read"
+                member _.TotalDuration = getDuration()
+                member _.DistanceTime _ = failwith "Duration lookup must not evaluate distance"
+                member _.Create _ = failwith "Duration lookup must not instantiate children"
+                member _.Scale _ = failwith "Duration lookup must not scale children"
+                member _.Ease(_, _) = failwith "Duration lookup must not ease children"
+                member _.Loop(_, _) = failwith "Duration lookup must not loop children"
+                member _.UnsubscribeAll() = failwith "Duration lookup must not alter callbacks" }
+
+        let maxima = test "Maximum retains negative finite nanosecond and infinite ordering" {
+            let ns = Duration.ofNanoseconds
+            let low, high = Duration MicroTime.NegativeInfinity, Duration.infinite
+            let cases = [
+                [| ns -7L |], ns -7L
+                [| ns 9L; ns 2L; ns 1L |], ns 9L
+                [| ns 1L; ns 9L; ns 2L |], ns 9L
+                [| ns 1L; ns 2L; ns 9L |], ns 9L
+                [| ns 9L; ns 9L; ns 1L; ns 9L |], ns 9L
+                [| ns 0L; ns 0L |], ns 0L
+                [| ns -9L; ns -2L; ns -7L |], ns -2L
+                [| ns -1L; ns 0L; ns 1L |], ns 1L
+                [| ns 9007199254740992L; ns 9007199254740993L |], ns 9007199254740993L
+                [| ns 9007199254740993L; ns 9007199254740992L |], ns 9007199254740993L
+                [| low; low |], low
+                [| low; ns -9L; ns -1L |], ns -1L
+                [| high; ns 1L; low |], high
+                [| ns 1L; high; low |], high
+                [| low; ns 1L; high |], high
+                [| high; high |], high
+            ]
+            for durations, expected in cases do
+                let members = durations |> Array.map (fun duration -> child (fun () -> duration))
+                let cache = ConcurrentGroupMembers members
+                Expect.equal cache.GroupDuration expected "Independent literal maximum, without zero seeding or float conversion"
+                Expect.equal (Animation.concurrent members).Duration expected "Public concurrent duration uses the same maximum"
+            let values = [| low; ns (System.Int64.MinValue + 1L); ns -9007199254740993L; ns -2L; ns -1L
+                            ns 0L; ns 1L; ns 2L; ns 9007199254740993L; ns (System.Int64.MaxValue - 1L); high |]
+            for left in values do
+                for right in values do
+                    let cache = ConcurrentGroupMembers [| child (fun () -> left); child (fun () -> right) |]
+                    Expect.equal cache.GroupDuration (max left right) "Original structural Duration comparison is the compatibility oracle"
+        }
+
+        let orderedReads = test "Duration reads stay deferred ordered complete and cached" {
+            for durations in [ [| Duration.ofNanoseconds -3L; Duration.ofNanoseconds -1L; Duration.ofNanoseconds -2L |]
+                               [| Duration.infinite; Duration.zero; Duration.ofNanoseconds 1L |] ] do
+                let reads = ResizeArray<int>()
+                let mutable changed = false
+                let members = durations |> Array.mapi (fun index duration -> child (fun () ->
+                    reads.Add index
+                    if changed then failwith "Cached reads must not consult children" else duration))
+                let group = Animation.concurrent members
+                Expect.isEmpty reads "Construction defers every child getter"
+                let expected = if durations.[0].IsInfinite then Duration.infinite else Duration.ofNanoseconds -1L
+                Expect.equal group.Duration expected "First lookup initializes duration"
+                Expect.sequenceEqual reads [0; 1; 2] "Exactly once, left to right, even after infinity"
+                changed <- true
+                for _ in 1 .. 10 do
+                    Expect.equal group.Duration expected "Keep the first successful result"
+                    Expect.equal group.TotalDuration expected "TotalDuration reuses the cache"
+                Expect.sequenceEqual reads [0; 1; 2] "Repeated lookups do not re-read children"
+        }
+
+        let retry = test "Failed duration getters leave the cache retryable" {
+            for failedIndex in 0 .. 2 do
+                let reads = ResizeArray<int>()
+                let failure = System.InvalidOperationException("duration getter failed")
+                let mutable failing = true
+                let members = Array.init 3 (fun index -> child (fun () ->
+                    reads.Add index
+                    if failing && index = failedIndex then raise failure
+                    if index = 0 then (if failing then Duration.infinite else Duration.ofNanoseconds -7L)
+                    else Duration.ofNanoseconds (int64 index)))
+                let group = Animation.concurrent members
+                Expect.isEmpty reads "Failure is deferred until lookup"
+                let caught = try group.Duration |> ignore; None with error -> Some error
+                Expect.isTrue (caught |> Option.exists (fun error -> obj.ReferenceEquals(error, failure))) "Propagate the original getter exception, including after infinity"
+                Expect.sequenceEqual reads [0 .. failedIndex] "Do not read beyond the failing getter"
+                failing <- false
+                Expect.equal group.Duration (Duration.ofNanoseconds 2L) "Retry discards the failed attempt's infinity and reads changed durations"
+                Expect.sequenceEqual reads ([0 .. failedIndex] @ [0; 1; 2]) "Retry restarts at the first child, not a partial maximum"
+                reads.Clear()
+                Expect.equal group.Duration (Duration.ofNanoseconds 2L) "Successful retry is cached"
+                Expect.isEmpty reads "Successful retry does not need another pass"
+        }
+
+        let publicGroups = test "Empty concurrent and mapped durations retain public behavior" {
+            let empty = Animation.concurrent (Seq.empty<IAnimation<unit>>)
+            Expect.equal empty.Duration Duration.zero "Public empty concurrent remains an empty animation"
+            Expect.equal empty.TotalDuration Duration.zero "Empty total duration"
+            let mutable evaluations = 0
+            let leaf duration iterations : IAnimation<unit, float> =
+                Animation.create (fun position -> evaluations <- evaluations + 1; position)
+                |> Animation.duration (Duration.ofNanoseconds duration)
+                |> Animation.loopN LoopMode.Repeat iterations
+            let a, b, c = leaf 1L 3, leaf 2L 2, leaf 6L 2
+            let pairs = Animation.map2 (+) a b
+            let triples = Animation.map3 (fun x y z -> x + y + z) a b c
+            for _ in 1 .. 3 do
+                Expect.equal pairs.Duration (Duration.ofNanoseconds 4L) "Map2 uses maximum child total duration"
+                Expect.equal triples.Duration (Duration.ofNanoseconds 12L) "Map3 uses maximum child total duration"
+            Expect.equal evaluations 0 "Duration lookup must not evaluate animation values"
+        }
+
+        let allocation = test "Fresh duration cache allocation does not grow with child count" {
+            let duration = Duration.ofNanoseconds 5L
+            let memberDefinition = child (fun () -> duration)
+            let small, large = [| memberDefinition |], Array.create 4096 memberDefinition
+            let measure members =
+                let mutable total = 0L
+                let before = System.GC.GetAllocatedBytesForCurrentThread()
+                for _ in 1 .. 64 do
+                    let cache = ConcurrentGroupMembers members
+                    total <- total + cache.GroupDuration.TotalNanoseconds
+                    System.GC.KeepAlive cache
+                let bytes = System.GC.GetAllocatedBytesForCurrentThread() - before
+                Expect.equal total 320L "Every fresh cache lookup completes"
+                bytes / 64L
+            // Child arrays/getters and assertions are outside the measured construction/read.
+            measure small |> ignore
+            measure large |> ignore
+            let smallBytes = [for _ in 1 .. 5 -> measure small] |> List.min
+            let largeBytes = [for _ in 1 .. 5 -> measure large] |> List.min
+            Expect.isLessThanOrEqual largeBytes (smallBytes + 256L) $"No per-child duration buffer or boxed comparison growth: {smallBytes} -> {largeBytes} bytes"
+            let cached = ConcurrentGroupMembers large
+            cached.GroupDuration |> ignore
+            let mutable total = 0L
+            let before = System.GC.GetAllocatedBytesForCurrentThread()
+            for _ in 1 .. 1024 do total <- total + cached.GroupDuration.TotalNanoseconds
+            let bytes = System.GC.GetAllocatedBytesForCurrentThread() - before
+            Expect.equal total 5120L "Cached lookups complete"
+            Expect.isLessThanOrEqual bytes 256L "Cached reads retain constant negligible allocation"
+        }
+
     [<Tests>]
     let tests =
         testList "Primitives.Animation.Groups" [
@@ -1318,6 +1456,11 @@ module ``Groups Tests`` =
                 Concurrent.progress
                 Concurrent.positionWithEasing
                 Concurrent.pauseResumeWithEasing
+                DurationCache.maxima
+                DurationCache.orderedReads
+                DurationCache.retry
+                DurationCache.publicGroups
+                DurationCache.allocation
             ]
 
             testList "Stop" [
