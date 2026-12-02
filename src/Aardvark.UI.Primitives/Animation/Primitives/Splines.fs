@@ -57,9 +57,15 @@ module AnimationSplinePrimitives =
                         let struct (a, b) = half s
 
                         let withinErrorTolerance =
-                            // Stop if either segment is invalid or has a near-zero length.
                             if a.Length < Epsilon || b.Length < Epsilon || not (isFinite a.Length) || not (isFinite b.Length) then
-                                true
+                                // Keep a genuine stationary/moving pair, otherwise retain the invalid/near-zero fallback.
+                                let movingLength =
+                                    if a.Length = 0.0 then b.Length
+                                    elif b.Length = 0.0 then a.Length
+                                    else 0.0
+                                not (movingLength >= Epsilon && isFinite movingLength &&
+                                     s.Length >= Epsilon && isFinite s.Length &&
+                                     a.MaxT > s.MinT && a.MaxT < s.MaxT)
 
                             // Skip error ratio computation if total length is close to zero.
                             // Force an initial subdivision for non-degenerate segments.
@@ -110,13 +116,20 @@ module AnimationSplinePrimitives =
                 s, sum.Value
 
             let lookup s =
-                let i =
+                let mutable i =
                     if s < 0.0 then 0
                     elif s > 1.0 then segments.Length - 1
                     else
                         segments |> Array.binarySearch (fun segment ->
                             if s < segment.Start then -1 elif s > segment.End then 1 else 0
                         ) |> ValueOption.get
+
+                // A stationary span has no distance width; use an adjacent moving span, including for extrapolation.
+                if segments.[i].Start = segments.[i].End then
+                    while i < segments.Length - 1 && segments.[i].Start = segments.[i].End do
+                        i <- i + 1
+                    while i > 0 && segments.[i].Start = segments.[i].End do
+                        i <- i - 1
 
                 let t = Fun.InvLerp(s, segments.[i].Start, segments.[i].End)
                 t |> lerp segments.[i].MinT segments.[i].MaxT

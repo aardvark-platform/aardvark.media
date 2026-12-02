@@ -178,6 +178,114 @@ module ``Primitives Tests`` =
                     Expect.equal spline.Samples [| 0.0; 1.0 |] "Invalid interior distances do not cause endless subdivision"
             }
 
+        let private stationaryCases = [|
+            "prefix half", (fun t -> if t <= 0.5 then 0.0 else 2.0 * t - 1.0), [|0.0; 0.5; 1.0|]
+            "suffix half", (fun t -> if t >= 0.5 then 1.0 else 2.0 * t), [|0.0; 0.5; 1.0|]
+            "prefix three quarters", (fun t -> if t <= 0.75 then 0.0 else 4.0 * t - 3.0), [|0.0; 0.5; 0.75; 1.0|]
+            "suffix three quarters", (fun t -> if t >= 0.25 then 1.0 else 4.0 * t), [|0.0; 0.25; 0.5; 1.0|]
+            "interior plateau", (fun t -> if t < 0.25 then 2.0 * t elif t <= 0.75 then 0.5 else 2.0 * t - 1.0), [|0.0; 0.25; 0.5; 0.75; 1.0|]
+            "both ends", (fun t -> if t <= 0.25 then 0.0 elif t >= 0.75 then 1.0 else 2.0 * t - 0.5), [|0.0; 0.25; 0.5; 0.75; 1.0|]
+        |]
+
+        let private distancePositions = [|
+            0.0; 1e-10; 0.125; 0.25 - 1e-10; 0.25; 0.25 + 1e-10; 0.375
+            0.5 - 1e-10; 0.5; 0.5 + 1e-10; 0.625; 0.75 - 1e-10; 0.75; 0.75 + 1e-10; 0.875; 1.0 - 1e-10; 1.0
+        |]
+
+        // The inverse of every monotone stationary test curve traverses the same line.
+        // Expected positions are affine in distance, not derived from spline samples/lookup.
+        let private stationaryTraversal distance (poses : ('T * 'T * (float -> 'T)) list) =
+            let failures = [
+                for name, curve, _ in stationaryCases do
+                    for origin, endpoint, expected in poses do
+                        for tolerance in [Splines.MinErrorTolerance; Splines.DefaultErrorTolerance] do
+                            let spline = Splines.Spline(distance, (curve >> expected), tolerance)
+                            let expectedLength = distance origin endpoint
+                            Expect.isLessThanOrEqual (abs(spline.Length - expectedLength)) 1e-10 $"{name}: retain analytical length"
+                            for s in distancePositions do
+                                let actual = spline.Evaluate s
+                                let error = distance actual (expected s)
+                                if not(isFinite error) || error > 1e-10 then
+                                    yield $"{name}, tolerance {tolerance}, distance {s}: expected {expected s}, got {actual}"
+            ]
+            Expect.isEmpty failures (String.concat "\n" failures)
+
+        let stationaryScalars = test "Stationary scalar spans preserve normalized distance" {
+            let poses = [
+                for origin, delta in [0.0, 1.0; 7.25, -2.5; -3.0, 8.0] do
+                    yield origin, origin + delta, (fun s -> origin + delta * s)
+            ]
+            stationaryTraversal (fun a b -> abs(a - b)) poses
+        }
+
+        let stationaryVectors = test "Stationary vector spans preserve normalized distance" {
+            let poses = [
+                for origin, delta in [V3d.Zero, V3d(3.0,4.0,0.0); V3d(7.0,-3.0,11.0), V3d(-3.0,-4.0,0.0); V3d(-5.0,2.0,-1.0), V3d(2.0,-4.0,4.0)] do
+                    yield origin, origin + delta, (fun s -> origin + s * delta)
+            ]
+            stationaryTraversal Vec.distance poses
+        }
+
+        let private stationarySnapshots distance (transform : float -> 'T) =
+            for name, curve, expected in stationaryCases do
+                for tolerance in [Splines.MinErrorTolerance; Splines.DefaultErrorTolerance] do
+                    let mutable calls = 0
+                    let evaluate t = calls <- calls + 1; transform (curve t)
+                    let spline = Splines.Spline(distance, evaluate, tolerance)
+                    let positions = distancePositions |> Array.map spline.Evaluate
+                    let count = calls
+                    let first, second = spline.Samples, spline.Samples
+                    Expect.equal first expected $"{name}: retain every stationary boundary"
+                    Expect.isFalse (obj.ReferenceEquals(first, second)) "Samples are independent mutable arrays"
+                    Array.fill first 0 first.Length nan
+                    Expect.equal second expected "Mutating a snapshot cannot alter another snapshot"
+                    Expect.equal spline.Samples expected "Later snapshots retain all original boundaries"
+                    Expect.equal calls count "Samples does not evaluate the curve"
+                    Expect.equal (distancePositions |> Array.map spline.Evaluate) positions "Snapshot mutation cannot affect distance lookup"
+
+        let stationarySamples = test "Stationary boundaries survive independent sample snapshots" {
+            stationarySnapshots (fun a b -> abs(a - b)) id
+            stationarySnapshots Vec.distance (fun t -> V3d(3.0*t,4.0*t,0.0))
+        }
+
+        let stationaryFallbacks = test "Stationary changes preserve degenerate bypass and nonfinite fallbacks" {
+            let prefix t = if t <= 0.5 then 0.0 else 2.0 * t - 1.0
+            let positions = [| -0.25; 0.0; 0.25; 0.5; 0.75; 1.0; 1.25 |]
+            for scale in [0.0; Epsilon * 0.25] do
+                let curve t = scale * prefix t
+                let spline = Splines.Spline((fun a b -> abs(a - b)), curve, Splines.MinErrorTolerance)
+                Expect.equal spline.Samples [|0.0; 1.0|] "Wholly constant and near-zero fallbacks remain unsubdivided"
+                for s in positions do Expect.equal (spline.Evaluate s) (curve s) "Keep original fallback parameterization"
+            for name, curve, _ in stationaryCases do
+                let mutable calls = 0
+                let evaluate t = calls <- calls + 1; curve t
+                let bypass = Splines.Spline((fun a b -> abs(a - b)), evaluate, infinity)
+                Expect.equal calls 2 $"{name}: infinite tolerance examines only endpoints"
+                Expect.equal bypass.Samples [|0.0; 1.0|] "Infinite tolerance retains the parent"
+                for s in positions do Expect.equal (bypass.Evaluate s) (curve s) "Infinite tolerance retains original parameterization"
+                let spline = Splines.Spline((fun a b -> abs(a - b)), curve, Splines.MinErrorTolerance)
+                Expect.isTrue (isNaN(spline.Evaluate nan)) "Zero-width distance spans do not convert NaN queries into finite points"
+                for s in [-infinity; infinity] do
+                    Expect.isTrue (isNaN(spline.Evaluate s)) "Original interpolation propagates infinite queries to NaN"
+            for invalid in [nan; infinity; -infinity] do
+                let spline = Splines.Spline((fun _ _ -> invalid), prefix, Splines.DefaultErrorTolerance)
+                Expect.equal spline.Samples [|0.0; 1.0|] "Nonfinite lengths retain their original fallback"
+                for s in positions do Expect.equal (spline.Evaluate s) (prefix s) "Nonfinite length retains original parameters"
+            for boundary in [0.25; 0.5; 0.75] do
+                let mutable calls = 0
+                let step t =
+                    calls <- calls + 1
+                    if calls > 256 then failwith "Stationary-half subdivision did not make bounded parameter progress"
+                    if t < boundary then 0.0 else 1.0
+                let spline = Splines.Spline((fun a b -> abs(a-b)), step, Splines.MinErrorTolerance)
+                Expect.equal spline.Length 1.0 "Discontinuous curves terminate when parameter endpoints become adjacent"
+                Expect.equal (spline.Evaluate 0.0, spline.Evaluate 1.0) (0.0,1.0) "Retain discontinuous endpoints without unbounded subdivision"
+            for origin, delta in [0.0, 1.0; 7.25, -2.5] do
+                let line t = origin + delta * t
+                let spline = Splines.Spline((fun a b -> abs(a-b)), line, Splines.MinErrorTolerance)
+                for s in positions do Expect.equal (spline.Evaluate s) (line s) "Unaffected affine extrapolation remains unchanged"
+        }
+
     module private CatmullRom =
 
         let empty =
@@ -395,6 +503,10 @@ module ``Primitives Tests`` =
                 Spline.sampleAllocations
                 Spline.infiniteTolerance
                 Spline.nonFinite
+                Spline.stationaryScalars
+                Spline.stationaryVectors
+                Spline.stationarySamples
+                Spline.stationaryFallbacks
             ]
 
             testList "Catmull-Rom" [
