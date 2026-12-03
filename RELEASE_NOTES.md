@@ -1,3 +1,5 @@
+- [Camera] Preserve held WASD movement when updating or releasing the FreeFly movement stick, preventing reverse drift when keyboard and stick input are combined
+
 ### 5.7.8
 - Complete `MutableApp` registered-resource cleanup in reverse registration order when a disposer fails, releasing the cancellation source before rethrowing the first failure with its original stack
 - Release previously compiled child tasks when composite scene compilation fails, preserving the original compilation error even if cleanup also fails
