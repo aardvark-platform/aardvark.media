@@ -585,9 +585,13 @@ module FreeFlyController =
             | MoveMovStick s ->
                 let s = scaleStick model.freeFlyConfig.touchScalesExponentially 2.5 s
                 let pos = V2d(s.distance * cos(s.angle * Constant.RadiansPerDegree), s.distance * -sin(s.angle * Constant.RadiansPerDegree))
-                startAnimation { model with moveVec = V3d(pos.X,model.moveVec.Y,pos.Y) }
+                let x = (if model.right then 1.0 else 0.0) - (if model.left then 1.0 else 0.0)
+                let z = (if model.forward then 1.0 else 0.0) - (if model.backward then 1.0 else 0.0)
+                startAnimation { model with moveVec = V3d(pos.X + x,model.moveVec.Y,pos.Y + z) }
             | ReleaseMovStick ->
-                startAnimation { model with moveVec = V3d(0.0,model.moveVec.Y,0.0) }   
+                let x = (if model.right then 1.0 else 0.0) - (if model.left then 1.0 else 0.0)
+                let z = (if model.forward then 1.0 else 0.0) - (if model.backward then 1.0 else 0.0)
+                startAnimation { model with moveVec = V3d(x,model.moveVec.Y,z) }
                 
             | MoveRotStick s ->
                 let s = scaleStick model.freeFlyConfig.touchScalesExponentially 0.75 s
