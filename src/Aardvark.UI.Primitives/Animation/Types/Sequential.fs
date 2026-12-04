@@ -79,14 +79,14 @@ and [<ReferenceEquality>] internal SequentialGroup<'Model, 'Value> =
     member x.FindMemberIndex(groupLocalTime : LocalTime) : int =
         let groupLocalTime = Groups.applyDistanceTimeToLocalTime groupLocalTime x
 
-        if groupLocalTime < LocalTime.zero then
+        if groupLocalTime.TotalNanoseconds < 0L then
             0
-        elif groupLocalTime >= LocalTime.ofDuration x.Duration then
+        elif groupLocalTime.TotalNanoseconds >= x.Duration.TotalNanoseconds then
             x.Members.Data.Length - 1
         else
             x.Members.Segments |> Array.binarySearch (fun s ->
-                if groupLocalTime < s.Start then -1
-                elif groupLocalTime >= s.End then 1
+                if groupLocalTime.TotalNanoseconds < s.Start.TotalNanoseconds then -1
+                elif groupLocalTime.TotalNanoseconds >= s.End.TotalNanoseconds then 1
                 else 0
             ) |> ValueOption.get
 
