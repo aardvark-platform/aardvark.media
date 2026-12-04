@@ -579,6 +579,118 @@ module ``Groups Tests`` =
                 ]
             }
 
+    module SequentialLookup =
+
+        let private group durations : SequentialGroup<unit, int> =
+            let members =
+                durations |> List.mapi (fun i duration ->
+                    Animation.create (fun _ -> i) |> Animation.duration duration) |> List.toArray
+            { Members = SequentialGroupMembers members
+              DistanceTimeFunction = DistanceTimeFunction.empty
+              Observable = Observable.empty }
+
+        let boundaries =
+            test "Member selection keeps half-open bounds and degenerate endpoints" {
+                let cases =
+                    [ [8L; 16L; 8L], [-8L, 0; 0L, 0; 7L, 0; 8L, 1; 9L, 1; 23L, 1; 24L, 2; 31L, 2; 32L, 2; 40L, 2]
+                      [8L], [-1L, 0; 0L, 0; 4L, 0; 8L, 0; 9L, 0]
+                      [0L], [-1L, 0; 0L, 0; 1L, 0]
+                      [0L; 0L; 0L], [-1L, 2; 0L, 2; 1L, 2]
+                      [0L; 8L; 0L; 16L; 0L], [-1L, 0; 0L, 1; 7L, 1; 8L, 3; 9L, 3; 23L, 3; 24L, 4; 25L, 4]
+                      [8L; 0L; 8L], [-1L, 0; 0L, 0; 7L, 0; 8L, 2; 9L, 2; 16L, 2; 17L, 2] ]
+                for durations, positions in cases do
+                    let definition = group (durations |> List.map Duration.ofNanoseconds)
+                    for time, expected in positions do
+                        Expect.equal (definition.FindMemberIndex(LocalTime.ofNanoseconds time)) expected $"Durations {durations}, position {time}ns"
+                let tail = group [Duration.ofNanoseconds 8L; Duration.infinite]
+                for time, expected in [System.Int64.MinValue, 0; -1L, 0; 0L, 0; 7L, 0; 8L, 1; 9L, 1; System.Int64.MaxValue - 1L, 1; System.Int64.MaxValue, 1] do
+                    Expect.equal (tail.FindMemberIndex(LocalTime.ofNanoseconds time)) expected "Infinite tail preserves raw time and endpoint selection"
+            }
+
+        let distanceTime =
+            test "Member selection applies easing and Repeat or Mirror before searching" {
+                let original = group (List.replicate 4 (Duration.ofSeconds 1.0))
+                let positions = [-0.5; 0.0; 0.5; 1.0; 2.0; 3.0; 4.0; 4.5; 5.0; 8.0; 8.5]
+                for mode, expected in
+                    [ LoopMode.Continue, [0; 0; 0; 1; 2; 3; 3; 3; 3; 3; 3]
+                      LoopMode.Repeat, [3; 0; 0; 1; 2; 3; 3; 0; 1; 3; 0]
+                      LoopMode.Mirror, [0; 0; 0; 1; 2; 3; 3; 3; 3; 0; 0] ] do
+                    let definition = original.Loop(2, mode)
+                    for time, index in List.zip positions expected do
+                        Expect.equal (definition.FindMemberIndex(LocalTime.ofSeconds time)) index $"{mode} at {time}s"
+                let mutable calls = 0
+                let eased = original.Ease((fun t -> calls <- calls + 1; 2.0 * t - 0.25), false)
+                for time, expected in [-1.0, 0; 0.0, 0; 0.5, 0; 1.0, 1; 1.5, 2; 2.0, 3; 2.5, 3; 4.0, 3] do
+                    let before = calls
+                    Expect.equal (eased.FindMemberIndex(LocalTime.ofSeconds time)) expected "Eased position, including overshoot"
+                    Expect.equal calls (before + 1) "Evaluate easing once, even at guarded endpoints"
+                let transformed = original.Loop(2, LoopMode.Mirror).Ease((fun t -> t * t), false)
+                for time, expected in [0.0, 0; 2.0, 1; 4.0, 3; 6.0, 1; 8.0, 0] do
+                    Expect.equal (transformed.FindMemberIndex(LocalTime.ofSeconds time)) expected "Mirror precedes easing"
+            }
+
+        let ordering =
+            test "Nanosecond ordering matches LocalTime at finite extremes and infinities" {
+                let values =
+                    [System.Int64.MinValue; System.Int64.MinValue + 1L; System.Int64.MinValue + 2L
+                     -(1L <<< 53); -1L; 0L; 1L; (1L <<< 53); (1L <<< 53) + 1L
+                     System.Int64.MaxValue - 2L; System.Int64.MaxValue - 1L; System.Int64.MaxValue]
+                    |> List.map LocalTime.ofNanoseconds
+                for left in values do
+                    for right in values do
+                        Expect.equal (left.TotalNanoseconds < right.TotalNanoseconds) (left < right) "Less-than matches structural ordering"
+                        Expect.equal (left.TotalNanoseconds >= right.TotalNanoseconds) (left >= right) "Greater-or-equal matches structural ordering"
+            }
+
+        let effectsAndFailure =
+            test "Lookup preserves lazy getter order and failed-search behavior" {
+                let events = ResizeArray<string>()
+                let child i =
+                    { new IAnimation<unit> with
+                        member _.TotalDuration = events.Add($"duration{i}"); Duration.ofSeconds 1.0
+                        member _.Duration = failwith "Unexpected child duration read"
+                        member _.DistanceTime _ = failwith "Unexpected child distance-time read"
+                        member _.Create _ = failwith "Unexpected child creation"
+                        member _.Scale _ = failwith "Unexpected child scale"
+                        member _.Ease(_, _) = failwith "Unexpected child easing"
+                        member _.Loop(_, _) = failwith "Unexpected child loop"
+                        member _.UnsubscribeAll() = failwith "Unexpected child subscription" }
+                    |> Animation.adapter
+                let definition : SequentialGroup<unit, unit> =
+                    { Members = SequentialGroupMembers [|child 0; child 1; child 2|]
+                      DistanceTimeFunction = { DistanceTimeFunction.empty with Easing = System.Func<_,_>(fun t -> events.Add "easing"; t) }
+                      Observable = Observable.empty }
+                Expect.isEmpty events "Construction does not read children"
+                Expect.equal (definition.FindMemberIndex(LocalTime.ofSeconds -1.0)) 0 "Negative endpoint"
+                Expect.sequenceEqual events ["duration0"; "duration1"; "duration2"; "easing"] "Duration cache initializes left-to-right before easing"
+                events.Clear()
+                for time in [0.0; 0.5; 1.0; 2.5; 3.0; 4.0] do definition.FindMemberIndex(LocalTime.ofSeconds time) |> ignore
+                Expect.sequenceEqual events (List.replicate 6 "easing") "Cached lookups retain one easing call and no child reads"
+                let invalid = group [Duration.ofSeconds 2.0; Duration.ofSeconds 2.0]
+                let segments = invalid.Members.Segments
+                segments.[0] <- { segments.[0] with End = LocalTime.ofSeconds 1.0 }
+                segments.[1] <- { segments.[1] with Start = LocalTime.ofSeconds 3.0 }
+                Expect.throwsT<System.ArgumentException> (fun () -> invalid.FindMemberIndex(LocalTime.ofSeconds 2.0) |> ignore) "A search miss still fails through ValueOption.get"
+            }
+
+        let allocation =
+            test "Cached interior lookup avoids boxed time comparisons" {
+                let counts = [|1; 4096|]
+                let allocations =
+                    counts |> Array.map (fun count ->
+                        let definition = group (List.replicate count (Duration.ofSeconds 1.0))
+                        let time = LocalTime.ofSeconds (float count * 0.5)
+                        let mutable result = 0
+                        for _ in 1 .. 128 do result <- definition.FindMemberIndex time
+                        let before = System.GC.GetAllocatedBytesForCurrentThread()
+                        for _ in 1 .. 256 do result <- definition.FindMemberIndex time
+                        let bytes = System.GC.GetAllocatedBytesForCurrentThread() - before
+                        Expect.equal result (count / 2) "Interior member consumed outside allocation interval"
+                        bytes)
+                let measured = System.String.Join(", ", allocations)
+                Expect.isTrue (allocations |> Array.forall (fun bytes -> bytes <= 256L * 128L)) $"Cached lookup allocation budget 128 B/call for 1 and 4096 children: {measured} B per 256 calls"
+            }
+
     module Concurrent =
 
         let progress =
@@ -1312,6 +1424,11 @@ module ``Groups Tests`` =
                 Sequential.negativeEasing LoopMode.Continue
                 Sequential.empty
                 Sequential.emptyMember
+                SequentialLookup.boundaries
+                SequentialLookup.distanceTime
+                SequentialLookup.ordering
+                SequentialLookup.effectsAndFailure
+                SequentialLookup.allocation
             ]
 
             testList "Concurrent" [
