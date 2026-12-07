@@ -136,9 +136,123 @@ module ``Updater Tests`` =
         Expect.equal calls.Count (count + 1) "Invoke exactly once"
         Expect.equal calls.[count] (value, Guid.Empty, key.ElementId, ["payload"]) "Preserve invocation arguments"
 
+    let private deferredApp (dom : DomNode<int>) (model : aval<int>) (pending : ResizeArray<Guid * seq<int>>) dispose =
+        { new IMutableApp<int, int> with
+            member _.Dom = dom :> IDomNode<int>
+            member _.Model = model
+            member _.Update(session, messages) = pending.Add(session, messages)
+            member _.UpdateLock = pending :> obj
+            member _.CancellationToken = System.Threading.CancellationToken.None
+            member _.Register _ = failtest "Unexpected resource registration"
+            member _.Dispose() = dispose() }
+
+    let private checkParentForwarding kind count =
+        let parent = FSharp.Control.Event<string>()
+        let model = cval 3
+        let pending = ResizeArray<Guid * seq<int>>()
+        let nestedPending = ResizeArray<Guid * seq<int>>()
+        let forwarded = ResizeArray<int>()
+        let translations = ResizeArray<int * string>()
+        let outward = ResizeArray<int * int>()
+        let enumerations = Array.zeroCreate<int> 3
+        let yields = ResizeArray<int>()
+        let mutable childDisposed = 0
+        let mutable nestedDisposed = 0
+        let nestedApp =
+            deferredApp (Incremental.button (AttributeMap.single eventName (AttributeValue.Event (Event.ofTrigger (fun () -> 7)))) AList.empty)
+                (AVal.constant 0) nestedPending (fun () -> nestedDisposed <- nestedDisposed + 1)
+        let nested =
+            DomNode.SubApp {
+                new ISubApp<int, int, int> with
+                    member _.Start() = nestedApp
+                    member _.ToInner(_, message) = forwarded.Add message; Seq.empty
+                    member _.ToOuter(_, message) = Seq.singleton message }
+        let childApp = deferredApp nested model pending (fun () -> childDisposed <- childDisposed + 1)
+        let node =
+            DomNode.SubApp {
+                new ISubApp<int, int, string> with
+                    member _.Start() = childApp
+                    member _.ToOuter(value, message) =
+                        outward.Add(value, message)
+                        Seq.singleton $"{value}:{message}"
+                    member _.ToInner(value, message) =
+                        let index = translations.Count
+                        translations.Add(value, message)
+                        let stable = [for i in 1 .. count -> value + 10 * Int32.Parse message + i]
+                        if kind = "stable" then stable
+                        else
+                            seq {
+                                enumerations.[index] <- enumerations.[index] + 1
+                                if kind = "single-use" && enumerations.[index] > 1 then
+                                    failwith "Translation sequence enumerated twice"
+                                for item in stable do
+                                    let item = if kind = "changing" then item + 100 * enumerations.[index] else item
+                                    yields.Add item
+                                    yield item
+                            } }
+        let updater = node.NewUpdater(Unchecked.defaultof<IHttpRequest>)
+        let handlers, baseState = createState()
+        let state = { baseState with messages = parent.Publish }
+        let mutable destroyed = false
+        try
+            updater.Update(AdaptiveToken.Top, state, ValueSome (fun self -> JSExpr.AppendChild(JSExpr.Body, self))) |> ignore
+            let expected =
+                [| [for i in 1 .. count -> 53 + i]
+                   [for i in 1 .. count -> 57 + i]
+                   [for i in 1 .. count -> 99 + i] |]
+                |> Array.map (List.map (fun item -> if kind = "changing" then item + 100 else item))
+            for i, (value, message) in List.indexed [3, "5"; 7, "5"; 9, "9"] do
+                transact (fun () -> model.Value <- value)
+                parent.Trigger message
+                Expect.equal pending.Count (i + 1) "Queue exactly one child batch per parent message, including empty batches"
+                Expect.equal (fst pending.[i]) Guid.Empty "Parent forwarding retains the empty session ID"
+                Expect.sequenceEqual forwarded (expected |> Array.take (i + 1) |> Array.collect List.toArray) "Nested sub-app sees ordered translated messages immediately"
+                // The app stores the sequence without consuming it; change the model before later consumption.
+                transact (fun () -> model.Value <- 1000)
+            Expect.sequenceEqual translations [3, "5"; 7, "5"; 9, "9"] "Translate once using the current model, including repeated parent messages"
+            let consumed =
+                pending |> Seq.map (fun (_, messages) -> messages |> Seq.toList) |> Seq.toArray
+            Expect.equal consumed expected "Deferred child consumption must match the nested sub-app batch for batch"
+            Expect.sequenceEqual (consumed |> Array.collect List.toArray) forwarded "Both consumers receive identical ordered values"
+            if kind <> "stable" then
+                Expect.equal enumerations [|1; 1; 1|] "Enumerate each translation once, even empty batches"
+                Expect.sequenceEqual yields forwarded "Enumeration side effects occur once per forwarded value"
+            pending.Clear()
+            // Child-to-parent event mapping still uses its session and the current child model.
+            transact (fun () -> model.Value <- 42)
+            let session = Guid.Parse "2d8d27cd-7719-40ad-a63d-1bb75fc972a0"
+            let handler = handlers.TryGet(ChannelId(updater.Id, eventName), 0uy) |> ValueOption.get
+            Expect.equal (handler.invoke session updater.Id [] |> Seq.toList) ["42:7"] "Outward mapping remains intact"
+            Expect.sequenceEqual outward [42, 7] "Outward mapping reads the current child model"
+            Expect.equal (pending |> Seq.map (fun (id, messages) -> id, Seq.toList messages) |> Seq.toList) [session, [7]] "Child event keeps its session and ordered batch"
+            let forwardedCount = forwarded.Count
+            let translationCount = translations.Count
+            let childBatches = pending.Count
+            let nestedBatches = nestedPending.Count
+            updater.Destroy(state, JSExpr.GetElementById updater.Id) |> ignore
+            destroyed <- true
+            parent.Trigger "ignored-after-destroy"
+            Expect.equal (translations.Count, forwarded.Count, pending.Count, nestedPending.Count) (translationCount, forwardedCount, childBatches, nestedBatches) "Teardown unsubscribes parent and nested forwarding"
+            Expect.equal (childDisposed, nestedDisposed) (1, 1) "Teardown disposes both apps once"
+            Expect.isTrue (handlers.TryGet(ChannelId(updater.Id, eventName))).IsNone "Teardown unregisters child event handlers"
+        finally
+            if not destroyed then updater.Destroy(state, JSExpr.GetElementById updater.Id) |> ignore
+
     [<Tests>]
     let tests =
         testList "DOM.Updater" [
+            test "Lazy changing parent translations share one ordered child snapshot" {
+                for count in [3; 1; 0] do checkParentForwarding "changing" count
+            }
+            test "Single-use parent translations are consumed only once" {
+                for count in [3; 1; 0] do checkParentForwarding "single-use" count
+            }
+            test "Parent translation enumeration side effects occur once" {
+                for count in [3; 1; 0] do checkParentForwarding "effects" count
+            }
+            test "Stable parent batches retain model session mapping and teardown behavior" {
+                for count in [0; 1; 3] do checkParentForwarding "stable" count
+            }
             test "Unknown versions preserve active and pending handlers" {
                 let handlers = EventHandlers<string>()
                 let key = ChannelId("source", eventName)
