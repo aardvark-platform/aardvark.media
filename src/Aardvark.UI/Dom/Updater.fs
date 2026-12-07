@@ -722,7 +722,7 @@ module internal Updaters =
 
                 let subscription = 
                     state.messages.Subscribe(fun msg -> 
-                        let msgs = n.App.ToInner(m.Model.GetValue(), msg)
+                        let msgs = n.App.ToInner(m.Model.GetValue(), msg) |> Seq.toList
                         m.Update(Guid.Empty, msgs)
                         for m in msgs do subject.Trigger m
                     )
