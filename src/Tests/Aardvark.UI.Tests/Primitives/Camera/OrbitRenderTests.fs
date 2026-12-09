@@ -3,6 +3,7 @@ namespace Aardvark.UI.Tests
 open System
 open Aardvark.Base
 open Aardvark.Application
+open Aardvark.Rendering
 open Aardvark.UI.Primitives
 open Expecto
 
@@ -165,5 +166,156 @@ module ``Orbit Render Tests`` =
                     for mask, tiny, last, (single, a), (multiple, b) in measurements do
                         Expect.isTrue (Double.IsFinite a && Double.IsFinite b) "Consume every completed update"
                         Expect.isLessThanOrEqual multiple (single + 512.0) $"mask={mask}, tiny={tiny}, last={last}: no per-component camera reconstruction")
+            }
+        ]
+
+    // Original two-camera formula is a bit-level compatibility oracle, not the geometry oracle.
+    let private originalView (s : OrbitState) =
+        let basis = M44d.FromBasis(s.right, Vec.cross s.sky s.right, s.sky, V3d.Zero)
+        let sphere = V2d(s.phi, s.theta).CartesianFromSpherical() * s._radius
+        let position = basis.TransformPos sphere + s.center
+        let view = CameraView.lookAt position s.center s.sky
+        view.WithLocation(view.Location + s.pan.X * view.Right + s.pan.Y * view.Up)
+
+    let private sameFloat expected actual =
+        if Double.IsNaN expected then Expect.isTrue (Double.IsNaN actual) "Preserve NaN propagation"
+        else Expect.equal (BitConverter.DoubleToInt64Bits actual) (BitConverter.DoubleToInt64Bits expected) "Preserve finite/infinite values and signed zero bits"
+
+    let private sameVector (expected : V3d) (actual : V3d) =
+        sameFloat expected.X actual.X; sameFloat expected.Y actual.Y; sameFloat expected.Z actual.Z
+
+    let private sameMatrix (expected : M44d) (actual : M44d) =
+        for row in 0 .. 3 do
+            for column in 0 .. 3 do sameFloat expected.[row, column] actual.[row, column]
+
+    let private sameView (expected : CameraView) (actual : CameraView) =
+        for property in [CameraView.location; CameraView.forward; CameraView.up; CameraView.right; (fun view -> view.Sky)] do
+            sameVector (property expected) (property actual)
+        sameMatrix expected.ViewTrafo.Forward actual.ViewTrafo.Forward
+        sameMatrix expected.ViewTrafo.Backward actual.ViewTrafo.Backward
+        let orientation (view : CameraView) =
+            try Choice1Of2 (M44d.Rotation view.Orientation)
+            with error -> Choice2Of2 (error.GetType(), error.Message)
+        match orientation expected, orientation actual with
+        | Choice1Of2 e, Choice1Of2 a -> sameMatrix e a
+        | Choice2Of2 e, Choice2Of2 a -> Expect.equal a e "Preserve degenerate orientation failure"
+        | _ -> failtest "Orientation success/failure changed"
+
+    let private preserved (before : OrbitState) (actual : OrbitState) =
+        for expected, result in [before.sky, actual.sky; before.right, actual.right; before.center, actual.center] do sameVector expected result
+        for expected, result in [before.phi, actual.phi; before.theta, actual.theta; before._radius, actual._radius; before.pan.X, actual.pan.X; before.pan.Y, actual.pan.Y] do sameFloat expected result
+        Expect.equal (actual.targetPhi, actual.targetTheta, actual.targetRadius, actual.targetCenter, actual.targetPan)
+            (before.targetPhi, before.targetTheta, before.targetRadius, before.targetCenter, before.targetPan) "Targets survive unchanged"
+        Expect.equal (actual.dragStart, actual.panning, actual.lastRender, actual.radiusRange, actual.thetaRange, actual.moveSensitivity, actual.zoomSensitivity, actual.speed)
+            (before.dragStart, before.panning, before.lastRender, before.radiusRange, before.thetaRange, before.moveSensitivity, before.zoomSensitivity, before.speed) "Interaction state ranges timing and sensitivities survive"
+        Expect.isTrue (obj.ReferenceEquals(actual.config, before.config)) "Configuration identity survives"
+        Expect.isFalse (obj.ReferenceEquals(actual._view, before._view)) "Always construct a fresh camera"
+
+    let private perCall (action : unit -> obj) =
+        for _ in 1 .. 256 do GC.KeepAlive(action())
+        let mutable last = null
+        let before = GC.GetAllocatedBytesForCurrentThread()
+        for _ in 1 .. 128 do last <- action()
+        let bytes = GC.GetAllocatedBytesForCurrentThread() - before
+        GC.KeepAlive last
+        float bytes / 128.0
+
+    [<Tests>]
+    let withViewTests =
+        testList "Primitives.Camera.Controller.Orbit.WithView" [
+            test "Panned frames transforms and orientation match independent geometry" {
+                for basis in bases do
+                    let seed = prepare basis 31 false (Some MicroTime.Second) 0.4
+                    for center in [V3d.Zero; V3d(2.0, -3.0, 4.0); V3d(1e5, -2e5, 3e5)] do
+                        for phi, theta in [0.0, 0.0; Constant.PiHalf, 0.0; -0.7, 0.2; 1.4, -0.5; 2.9, 1.3; -12.0, -1.2] do
+                            for radius in [0.1; 5.0; 40.0] do
+                                for pan in [V2d.Zero; V2d(0.25, -0.5); V2d(-2.0, 3.0)] do
+                                    let before = { seed with center = center; phi = phi; theta = theta; _radius = radius; pan = pan }
+                                    let actual = OrbitState.withView before
+                                    preserved before actual
+                                    sameView (originalView before) actual._view
+                                    // Independent association loses a few ulps before center subtraction; the exact oracle above remains bitwise.
+                                    let near (a : V3d) (b : V3d) label =
+                                        let tolerance = 1e-10 + 32.0 * 2.2204460492503131e-16 * center.Length / radius
+                                        Expect.isLessThanOrEqual (a - b).Length tolerance label
+                                    let right, sky = basis
+                                    let position = center + right * (radius * cos phi * cos theta) + cross sky right * (radius * sin phi * cos theta) + sky * (radius * sin theta)
+                                    let forward = norm (center - position)
+                                    let cameraRight = norm (cross forward sky)
+                                    let up = norm (cross cameraRight forward)
+                                    let location = position + pan.X * cameraRight + pan.Y * up
+                                    near actual._view.Location location "Independent spherical basis and panned location"
+                                    near actual._view.Forward forward "Independent normalized look direction"
+                                    near actual._view.Right cameraRight "Independent horizontal frame"
+                                    near actual._view.Up up "Independent normalized up"
+                                    near (actual._view.ViewTrafo.Forward.TransformPos location) V3d.Zero "View transform maps camera origin to zero"
+                                    near (actual._view.ViewTrafo.Forward.TransformDir cameraRight) V3d.XAxis "View transform right axis"
+                                    near (actual._view.ViewTrafo.Forward.TransformDir up) V3d.YAxis "View transform up axis"
+                                    near (actual._view.ViewTrafo.Forward.TransformDir forward) -V3d.ZAxis "View transform forward axis"
+                                    near (actual._view.ViewTrafo.Backward.TransformPos V3d.Zero) location "Inverse view transform camera location"
+                                    let rotation = M33d.Rotation actual._view.Orientation
+                                    near rotation.C0 cameraRight "Orientation right column"
+                                    near rotation.C1 forward "Orientation forward column"
+                                    near rotation.C2 up "Orientation up column"
+                                    let repeated = OrbitState.withView actual
+                                    preserved actual repeated
+                                    sameView actual._view repeated._view
+            }
+            test "Degenerate extreme and nonfinite inputs retain original arithmetic" {
+                let seed = prepare bases.Head 31 false (Some MicroTime.Second) 0.4
+                let cases = [
+                    yield { seed with _radius = 0.0 }; yield { seed with _radius = -2.0 }
+                    yield { seed with sky = V3d.Zero }; yield { seed with right = V3d.Zero }
+                    yield { seed with right = seed.sky }; yield { seed with right = V3d(1.0, 2.0, 3.0) }
+                    yield { seed with right = V3d(1e-300, 0.0, 0.0); sky = V3d(0.0, 1e-300, 0.0) }
+                    yield { seed with right = V3d(1e300, 0.0, 0.0); sky = V3d(0.0, 1e300, 0.0) }
+                    yield { seed with center = V3d(float (1L <<< 53)); _radius = 0.1 }
+                    yield { seed with center = V3d(1e300); _radius = 1e-300 }
+                    yield { seed with center = V3d(-0.0, 0.0, -0.0); phi = -0.0; theta = -0.0; pan = V2d(-0.0, -0.0) }
+                    for value in [Double.NaN; Double.PositiveInfinity; Double.NegativeInfinity] do
+                        yield { seed with phi = value }; yield { seed with theta = value }; yield { seed with _radius = value }
+                        yield { seed with center = V3d(value, 2.0, 3.0) }; yield { seed with sky = V3d(0.0, value, 0.0) }
+                        yield { seed with right = V3d(value, 0.0, 0.0) }; yield { seed with pan = V2d(value, -value) }
+                ]
+                for input in cases do
+                    for pan in [input.pan; V2d.Zero] do
+                        let before = { input with pan = pan }
+                        let actual = OrbitState.withView before
+                        preserved before actual
+                        sameView (originalView before) actual._view
+            }
+            test "Target-only updates still rebuild a fresh camera without advancing current coordinates" {
+                let before = prepare bases.Head 0 false (Some MicroTime.Second) 0.4
+                let cases = [
+                    before, SetTargetPhi 1.1, { before with targetPhi = 1.1 }
+                    before, SetTargetPhi before.targetPhi, before
+                    before, SetTargetTheta before.targetTheta, before
+                    before, SetTargetRadius before.targetRadius, before
+                    before, SetTargetTheta 4.0, { before with targetTheta = 1.1 }
+                    before, SetTargetTheta -4.0, { before with targetTheta = -1.1 }
+                    before, SetTargetRadius 100.0, { before with targetRadius = 80.0 }
+                    before, SetTargetRadius -1.0, { before with targetRadius = 0.3 }
+                    before, SetTargetCenter V3d.III, { before with targetCenter = V3d.III; targetPan = V2d.Zero }
+                    before, Wheel (V2d(0.0, 3.0)), { before with targetRadius = before.targetRadius - 3.0 * before.zoomSensitivity }
+                    before, MouseMove (V2i(22, 28)), { before with targetPan = V2d(-0.125, -0.075) + before.targetPan; dragStart = Some(V2i(22, 28)) }
+                    { before with panning = false }, MouseMove (V2i(22, 28)), { before with panning = false; targetPhi = before.targetPhi - 0.125; targetTheta = before.targetTheta - 0.075; dragStart = Some(V2i(22, 28)) }
+                ]
+                for input, message, expected in cases do
+                    let actual = OrbitController.update input message
+                    preserved expected actual
+                    sameView (originalView input) actual._view
+                let idle = { before with dragStart = None }
+                Expect.isTrue (obj.ReferenceEquals(OrbitController.update idle (MouseMove V2i.Zero), idle)) "Unpressed movement remains a no-op"
+                for message in [MouseDown(MouseButtons.Right, V2i.Zero); MouseUp(MouseButtons.Right, V2i.Zero)] do
+                    Expect.isTrue (obj.ReferenceEquals((OrbitController.update before message)._view, before._view)) "Non-reconstructing mouse paths retain the camera"
+            }
+            test "View reconstruction allocates one camera plus its state record" {
+                let seed = prepare bases.Head 0 false None 1.0
+                let record = perCall (fun () -> { seed with _view = seed._view } :> obj)
+                let camera = perCall (fun () -> CameraView(seed.sky, V3d.Zero, -V3d.XAxis, V3d.ZAxis, V3d.YAxis) :> obj)
+                for pan in [V2d.Zero; V2d(0.25, -0.5)] do
+                    let before = { seed with pan = pan }
+                    let bytes = perCall (fun () -> OrbitState.withView before :> obj)
+                    Expect.isLessThanOrEqual bytes (record + camera + 64.0) $"Single-camera budget: state={record} B, camera={camera} B, withView={bytes} B"
             }
         ]
