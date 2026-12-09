@@ -14,10 +14,12 @@ module OrbitState =
         let basis = M44d.FromBasis(s.right, Vec.cross s.sky s.right, s.sky, V3d.Zero)
         let onSphere = V2d(s.phi, s.theta).CartesianFromSpherical()  * s._radius
         let position = basis.TransformPos(onSphere) + s.center
-        let view = CameraView.lookAt position s.center s.sky
-        let withPan = view.WithLocation(view.Location + s.pan.X * view.Right + s.pan.Y * view.Up )
+        let forward = s.center - position |> Vec.Normalized
+        let right = Vec.Cross(forward, s.sky) |> Vec.Normalized
+        let up = Vec.Cross(right, forward) |> Vec.Normalized
+        let location = position + s.pan.X * right + s.pan.Y * up
 
-        { s with _view = withPan }
+        { s with _view = CameraView(s.sky, location, forward, up, right) }
 
     let create' (right : V3d) (sky : V3d) (center : V3d) (phi : float) (theta : float) (r : float) =
         let thetaRange = Range1d(-Constant.PiHalf + 0.0001, Constant.PiHalf - 0.0001)
